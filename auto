@@ -6,14 +6,9 @@ local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local player = Players.LocalPlayer
 
 -- ========== CONFIG ==========
-local API_URL = ""
+local WS_URL = "wss://api.grapebot.site/ws"
 local PLACE_ID_SEA2 = 4442272183
 local PLACE_ID_SEA3 = 7449423635
-
--- Thời gian chờ tối đa cho mỗi lần long-poll (server sẽ giữ kết nối)
-local WAIT_TIMEOUT = 25
--- Server sẽ gửi heartbeat sau mỗi khoảng này để giữ kết nối
-local HEARTBEAT = 5
 
 local DARK_FRAGMENT = "Dark Fragment"
 local TUSHITA = "Tushita"
@@ -27,36 +22,10 @@ local LEVEL_RIP_INDRA = 2400
 local LEVEL_SOUL_REAPER = 1500
 local LEVEL_DOUGH_KING = 2500
 
-local joined = {}
+local joined = {}       -- đã teleport jobid nào
 local waitingForSeaChange = false
 
--- ========== HELPER: HTTP request ==========
-local function req(url)
-    local f
-    if syn and syn.request then
-        f = syn.request
-    elseif http_request then
-        f = http_request
-    elseif request then
-        f = request
-    else
-        f = function(o) return HttpService:RequestAsync(o) end
-    end
-
-    local ok, res = pcall(f, {
-        Url = url,
-        Method = "GET",
-        Headers = { ["Accept"] = "application/json" }
-    })
-
-    if ok and res and res.Body then
-        local suc, data = pcall(HttpService.JSONDecode, HttpService, res.Body)
-        if suc then return data end
-    end
-    return nil
-end
-
--- ========== KIỂM TRA VẬT PHẨM ==========
+-- ========== HELPER ==========
 local function hasItem(name)
     local ok, inv = pcall(function()
         return ReplicatedStorage.Remotes.CommF_:InvokeServer("getInventoryWeapons")
@@ -68,8 +37,6 @@ local function hasItem(name)
             end
         end
     end
-
-    -- Kiểm tra qua GUI nếu inventory không lấy được
     local gui = player:FindFirstChild("PlayerGui")
     if gui then
         local main = gui:FindFirstChild("Main")
@@ -94,34 +61,29 @@ local function getLevel()
 end
 
 local function waitLevel(target)
-    while getLevel() < target do
-        task.wait(5)
-    end
+    while getLevel() < target do task.wait(5) end
 end
 
--- ========== DI CHUYỂN SEA 2 ==========
 local function travelToSea2()
     if waitingForSeaChange then return false end
     if game.PlaceId == PLACE_ID_SEA2 then return true end
     waitingForSeaChange = true
-    print("[BossBot] Di chuyển từ Sea 3 về Sea 2...")
-    local success, err = pcall(function()
+    print("[BossBot] Di chuyển về Sea 2...")
+    local ok, err = pcall(function()
         ReplicatedStorage.Remotes.CommF_:InvokeServer("TravelDressrosa")
     end)
-    if not success then
-        print("[BossBot] Lỗi TravelDressrosa:", err)
+    if not ok then
+        print("Lỗi TravelDressrosa:", err)
         waitingForSeaChange = false
         return false
     end
-    while game.PlaceId ~= PLACE_ID_SEA2 do
-        task.wait(1)
-    end
-    print("[BossBot] Đã về Sea 2")
+    while game.PlaceId ~= PLACE_ID_SEA2 do task.wait(1) end
+    print("Đã về Sea 2")
     waitingForSeaChange = false
     return true
 end
 
--- ========== XÁC ĐỊNH MỤC TIÊU ==========
+-- ========== TARGET LOGIC (giữ nguyên) ==========
 local function getTarget()
     local lv = getLevel()
     local hasDarkFrag = hasItem(DARK_FRAGMENT)
@@ -154,85 +116,78 @@ local function getTarget()
     return nil, nil, nil
 end
 
--- ========== CHỜ BOSS QUA API (LONG-POLLING) ==========
-local function waitJob(boss)
-    local since = 0
-    local retryDelay = 2
-    print("[BossBot] Đang chờ boss:", boss)
-
-    while true do
-        local url = string.format(
-            "%s/items/simple?limit=10&since=%d&wait=%d&heartbeat=%d&username=%s",
-            API_URL, math.floor(since), WAIT_TIMEOUT, HEARTBEAT, player.Name
-        )
-
-        local data = req(url)
-
-        if not data or not data.ok then
-            print("[BossBot] Lỗi kết nối API, thử lại sau", retryDelay, "giây...")
-            task.wait(retryDelay)
-            retryDelay = math.min(retryDelay * 1.5, 15)
-            -- reset since về 0 để tránh bỏ lỡ boss mới
-            since = 0
-            continue
-        end
-
-        retryDelay = 2  -- reset khi thành công
-
-        -- Cập nhật `since` nếu server trả về `newest`
-        if data.newest and data.newest > since then
-            since = data.newest
-        end
-
-        -- Kiểm tra nếu có items
-        if data.items and #data.items > 0 then
-            for _, it in ipairs(data.items) do
-                local bossName = it.name or it.boss_name or ""
-                if bossName:lower() == boss:lower() then
-                    print("[BossBot] Tìm thấy!", bossName, "| JobID:", it.jobid)
-                    return it.jobid
-                end
-            end
-        end
-
-        -- Nếu server gửi heartbeat (không có dữ liệu mới) => gửi request tiếp ngay
-        -- Không cần delay thêm vì long-poll đã giữ kết nối đến timeout/heartbeat
-        -- Thực tế server đã đóng response, nên ta vào vòng lặp mới ngay lập tức
-    end
-end
-
--- ========== TELEPORT VỚI KIỂM TRA SEA ==========
+-- ========== TELEPORT ==========
 local function teleportWithSeaCheck(place, job)
-    if not job or job == "" or joined[job] then
-        return false
-    end
-
-    -- Nếu cần về Sea 2 cho Darkbeard
+    if not job or job == "" or joined[job] then return false end
     if place == PLACE_ID_SEA2 and game.PlaceId ~= PLACE_ID_SEA2 then
         if not travelToSea2() then
-            print("[BossBot] Không thể về Sea 2, bỏ qua Darkbeard")
+            print("Không thể về Sea 2, bỏ qua Darkbeard")
             return false
         end
         task.wait(2)
     end
-
     joined[job] = true
-
     local options = Instance.new("TeleportOptions")
     options.ServerInstanceId = job
     options.ShouldReserveServer = false
-
     local ok, err = pcall(function()
         TeleportService:TeleportAsync(place, {player}, options)
     end)
-
     if not ok then
-        print("[DEBUG] Teleport thất bại:", err)
+        print("Teleport thất bại:", err)
         joined[job] = nil
         return false
     end
     return true
 end
+
+-- ========== WEBSOCKET SETUP ==========
+local BossEvent = Instance.new("BindableEvent")  -- fire khi boss mục tiêu xuất hiện
+local ws
+local wsConnected = false
+
+local function connectWebSocket()
+    if ws then pcall(ws.Close, ws) end
+    ws = syn.websocket.connect(WS_URL)  -- Dành cho Synapse; nếu dùng executor khác hãy sửa cho phù hợp
+    wsConnected = true
+    print("[WebSocket] Đã kết nối")
+
+    -- Thread xử lý message
+    spawn(function()
+        while wsConnected do
+            local msg = ws:Receive()
+            if msg then
+                local data = HttpService:JSONDecode(msg)
+                if data.type == "boss" then
+                    local bossName = data.data.name
+                    local jobid = data.data.jobid
+                    print("[WS] Nhận boss:", bossName, jobid)
+                    -- Nếu boss này trùng với target hiện tại, fire event để main loop xử lý
+                    -- Main loop sẽ tự quyết định, ở đây ta chỉ bắn tín hiệu
+                    BossEvent:Fire(bossName, jobid)
+                elseif data.type == "init" then
+                    -- Không cần làm gì, có thể bỏ qua
+                end
+            else
+                break
+            end
+        end
+        print("[WebSocket] Ngắt kết nối, thử lại sau 5s...")
+        wsConnected = false
+        task.wait(5)
+        connectWebSocket()
+    end)
+
+    -- Thread gửi ping mỗi 30s
+    spawn(function()
+        while wsConnected do
+            task.wait(30)
+            pcall(function() ws:Send("ping") end)
+        end
+    end)
+end
+
+connectWebSocket()
 
 -- ========== MAIN LOOP ==========
 print("[BossBot] Bắt đầu. Level:", getLevel(), "Place ID:", game.PlaceId)
@@ -245,13 +200,21 @@ while true do
     end
 
     if getLevel() < needLevel then
-        print("[BossBot] Level chưa đủ (cần", needLevel, "), chờ...")
+        print("Level chưa đủ, chờ... (cần", needLevel, ")")
         waitLevel(needLevel)
     end
 
-    local job = waitJob(boss)
-    if job then
-        teleportWithSeaCheck(place, job)
-        task.wait(8)  -- đợi game load sau teleport
+    print("Đang chờ boss:", boss, "...")
+
+    -- Chờ cho đến khi nhận được boss mong muốn qua WebSocket
+    while true do
+        local receivedBoss, jobid = BossEvent.Event:Wait()
+        if receivedBoss:lower() == boss:lower() then
+            print("[BossBot] Tìm thấy boss qua WS:", receivedBoss, jobid)
+            teleportWithSeaCheck(place, jobid)
+            task.wait(8)  -- đợi load game sau teleport
+            break
+        end
+        -- Nếu không phải target, bỏ qua và tiếp tục chờ
     end
 end
