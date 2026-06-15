@@ -1,0 +1,257 @@
+repeat task.wait() until game:IsLoaded()
+local Players = game:GetService("Players")
+local TeleportService = game:GetService("TeleportService")
+local HttpService = game:GetService("HttpService")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local player = Players.LocalPlayer
+
+-- ========== CONFIG ==========
+local API_URL = ""
+local PLACE_ID_SEA2 = 4442272183
+local PLACE_ID_SEA3 = 7449423635
+
+-- Thời gian chờ tối đa cho mỗi lần long-poll (server sẽ giữ kết nối)
+local WAIT_TIMEOUT = 25
+-- Server sẽ gửi heartbeat sau mỗi khoảng này để giữ kết nối
+local HEARTBEAT = 5
+
+local DARK_FRAGMENT = "Dark Fragment"
+local TUSHITA = "Tushita"
+local YAMA = "Yama"
+local VALKYRIE_HELM = "Valkyrie Helm"
+local CDK = "Cursed Dual Katana"
+local SGT = "Soul Guitar"
+
+local LEVEL_DARKBEARD = 900
+local LEVEL_RIP_INDRA = 2400
+local LEVEL_SOUL_REAPER = 1500
+local LEVEL_DOUGH_KING = 2500
+
+local joined = {}
+local waitingForSeaChange = false
+
+-- ========== HELPER: HTTP request ==========
+local function req(url)
+    local f
+    if syn and syn.request then
+        f = syn.request
+    elseif http_request then
+        f = http_request
+    elseif request then
+        f = request
+    else
+        f = function(o) return HttpService:RequestAsync(o) end
+    end
+
+    local ok, res = pcall(f, {
+        Url = url,
+        Method = "GET",
+        Headers = { ["Accept"] = "application/json" }
+    })
+
+    if ok and res and res.Body then
+        local suc, data = pcall(HttpService.JSONDecode, HttpService, res.Body)
+        if suc then return data end
+    end
+    return nil
+end
+
+-- ========== KIỂM TRA VẬT PHẨM ==========
+local function hasItem(name)
+    local ok, inv = pcall(function()
+        return ReplicatedStorage.Remotes.CommF_:InvokeServer("getInventoryWeapons")
+    end)
+    if ok and inv then
+        for _, it in pairs(inv) do
+            if (type(it) == "table" and it.Name == name) or (type(it) == "string" and it == name) then
+                return true
+            end
+        end
+    end
+
+    -- Kiểm tra qua GUI nếu inventory không lấy được
+    local gui = player:FindFirstChild("PlayerGui")
+    if gui then
+        local main = gui:FindFirstChild("Main")
+        if main then
+            local invGui = main:FindFirstChild("Inventory")
+            if invGui and invGui.Visible then
+                for _, v in pairs(invGui:GetDescendants()) do
+                    if v:IsA("TextLabel") and v.Text:find(name) then
+                        return true
+                    end
+                end
+            end
+        end
+    end
+    return false
+end
+
+local function getLevel()
+    return player:GetAttribute("Level")
+        or (player.Data and player.Data.Level and player.Data.Level.Value)
+        or 0
+end
+
+local function waitLevel(target)
+    while getLevel() < target do
+        task.wait(5)
+    end
+end
+
+-- ========== DI CHUYỂN SEA 2 ==========
+local function travelToSea2()
+    if waitingForSeaChange then return false end
+    if game.PlaceId == PLACE_ID_SEA2 then return true end
+    waitingForSeaChange = true
+    print("[BossBot] Di chuyển từ Sea 3 về Sea 2...")
+    local success, err = pcall(function()
+        ReplicatedStorage.Remotes.CommF_:InvokeServer("TravelDressrosa")
+    end)
+    if not success then
+        print("[BossBot] Lỗi TravelDressrosa:", err)
+        waitingForSeaChange = false
+        return false
+    end
+    while game.PlaceId ~= PLACE_ID_SEA2 do
+        task.wait(1)
+    end
+    print("[BossBot] Đã về Sea 2")
+    waitingForSeaChange = false
+    return true
+end
+
+-- ========== XÁC ĐỊNH MỤC TIÊU ==========
+local function getTarget()
+    local lv = getLevel()
+    local hasDarkFrag = hasItem(DARK_FRAGMENT)
+    local hasTushita = hasItem(TUSHITA)
+    local hasYama = hasItem(YAMA)
+    local hasHelm = hasItem(VALKYRIE_HELM)
+    local hasCDK = hasItem(CDK)
+    local hasSGT = hasItem(SGT)
+
+    print("[DEBUG] Level:", lv)
+    print("[DEBUG] Dark Fragment:", hasDarkFrag)
+    print("[DEBUG] Tushita:", hasTushita)
+    print("[DEBUG] Yama:", hasYama)
+    print("[DEBUG] Valkyrie Helm:", hasHelm)
+    print("[DEBUG] CDK:", hasCDK)
+    print("[DEBUG] SGT:", hasSGT)
+
+    if not hasDarkFrag and lv >= LEVEL_DARKBEARD then
+        return "Darkbeard", PLACE_ID_SEA2, LEVEL_DARKBEARD
+    end
+    if (not hasTushita or not hasYama) and lv >= LEVEL_RIP_INDRA then
+        return "rip_indra True Form", PLACE_ID_SEA3, LEVEL_RIP_INDRA
+    end
+    if hasHelm and lv >= LEVEL_SOUL_REAPER then
+        return "Soul Reaper", PLACE_ID_SEA3, LEVEL_SOUL_REAPER
+    end
+    if hasHelm and hasCDK and hasSGT and lv >= LEVEL_DOUGH_KING then
+        return "Dough King", PLACE_ID_SEA3, LEVEL_DOUGH_KING
+    end
+    return nil, nil, nil
+end
+
+-- ========== CHỜ BOSS QUA API (LONG-POLLING) ==========
+local function waitJob(boss)
+    local since = 0
+    local retryDelay = 2
+    print("[BossBot] Đang chờ boss:", boss)
+
+    while true do
+        local url = string.format(
+            "%s/items/simple?limit=10&since=%d&wait=%d&heartbeat=%d&username=%s",
+            API_URL, math.floor(since), WAIT_TIMEOUT, HEARTBEAT, player.Name
+        )
+
+        local data = req(url)
+
+        if not data or not data.ok then
+            print("[BossBot] Lỗi kết nối API, thử lại sau", retryDelay, "giây...")
+            task.wait(retryDelay)
+            retryDelay = math.min(retryDelay * 1.5, 15)
+            -- reset since về 0 để tránh bỏ lỡ boss mới
+            since = 0
+            continue
+        end
+
+        retryDelay = 2  -- reset khi thành công
+
+        -- Cập nhật `since` nếu server trả về `newest`
+        if data.newest and data.newest > since then
+            since = data.newest
+        end
+
+        -- Kiểm tra nếu có items
+        if data.items and #data.items > 0 then
+            for _, it in ipairs(data.items) do
+                local bossName = it.name or it.boss_name or ""
+                if bossName:lower() == boss:lower() then
+                    print("[BossBot] Tìm thấy!", bossName, "| JobID:", it.jobid)
+                    return it.jobid
+                end
+            end
+        end
+
+        -- Nếu server gửi heartbeat (không có dữ liệu mới) => gửi request tiếp ngay
+        -- Không cần delay thêm vì long-poll đã giữ kết nối đến timeout/heartbeat
+        -- Thực tế server đã đóng response, nên ta vào vòng lặp mới ngay lập tức
+    end
+end
+
+-- ========== TELEPORT VỚI KIỂM TRA SEA ==========
+local function teleportWithSeaCheck(place, job)
+    if not job or job == "" or joined[job] then
+        return false
+    end
+
+    -- Nếu cần về Sea 2 cho Darkbeard
+    if place == PLACE_ID_SEA2 and game.PlaceId ~= PLACE_ID_SEA2 then
+        if not travelToSea2() then
+            print("[BossBot] Không thể về Sea 2, bỏ qua Darkbeard")
+            return false
+        end
+        task.wait(2)
+    end
+
+    joined[job] = true
+
+    local options = Instance.new("TeleportOptions")
+    options.ServerInstanceId = job
+    options.ShouldReserveServer = false
+
+    local ok, err = pcall(function()
+        TeleportService:TeleportAsync(place, {player}, options)
+    end)
+
+    if not ok then
+        print("[DEBUG] Teleport thất bại:", err)
+        joined[job] = nil
+        return false
+    end
+    return true
+end
+
+-- ========== MAIN LOOP ==========
+print("[BossBot] Bắt đầu. Level:", getLevel(), "Place ID:", game.PlaceId)
+
+while true do
+    local boss, place, needLevel = getTarget()
+    if not boss then
+        print("[BossBot] Không còn boss cần farm. Dừng.")
+        break
+    end
+
+    if getLevel() < needLevel then
+        print("[BossBot] Level chưa đủ (cần", needLevel, "), chờ...")
+        waitLevel(needLevel)
+    end
+
+    local job = waitJob(boss)
+    if job then
+        teleportWithSeaCheck(place, job)
+        task.wait(8)  -- đợi game load sau teleport
+    end
+end
